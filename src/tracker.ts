@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { GitAPI, Repository, GitExtension } from './git';
+import { PendingFlagManager } from './pendingFlagManager';
 
 export interface CodeEvent {
     timestamp: number;
@@ -38,6 +39,7 @@ export class CopilotTracker implements vscode.Disposable {
     private agenticConfidenceThreshold: number = 70;
     private logger: vscode.OutputChannel;
     private gitAPI: GitAPI | null = null;
+    private flagManager: PendingFlagManager;
     
     // Track pending AI acceptance - DETERMINISTIC: only set by our intercepted commands
     private _pendingAIAccept: boolean = false;
@@ -50,7 +52,6 @@ export class CopilotTracker implements vscode.Disposable {
     
     // Track editing session state
     private _editingSessionActive: boolean = false;
-    private _affectedRepositories: Set<string> = new Set();
     
     // Confidence-based agentic detection state
     private _recentChanges: { uri: string; time: number; chars: number; isBackground: boolean }[] = [];
@@ -58,8 +59,9 @@ export class CopilotTracker implements vscode.Disposable {
     private _lastPasteTime: number = 0;
     private _highestConfidenceScore: number = 0;
     
-    constructor(logger: vscode.OutputChannel, gitAPI?: GitAPI) {
+    constructor(logger: vscode.OutputChannel, flagManager: PendingFlagManager, gitAPI?: GitAPI) {
         this.logger = logger;
+        this.flagManager = flagManager;
         this.gitAPI = gitAPI || null;
         this.updateConfiguration();
         
@@ -267,7 +269,7 @@ export class CopilotTracker implements vscode.Disposable {
                     }
                     
                     // Clear flags for affected repositories
-                    await this.clearAgenticFlags();
+                    this.clearAgenticFlags();
                 })
             );
         } catch (error) {
@@ -527,7 +529,6 @@ export class CopilotTracker implements vscode.Disposable {
         // Reset highest confidence for next session
         this._highestConfidenceScore = 0;
         this._editingSessionActive = false;
-        this._affectedRepositories.delete(repoPath);
     }
     
     /**
@@ -896,44 +897,9 @@ export class CopilotTracker implements vscode.Disposable {
     /**
      * Clear agentic flags from affected repositories (called on discard)
      */
-    private async clearAgenticFlags(): Promise<void> {
-        try {
-            let git: GitAPI;
-
-            if (this.gitAPI) {
-                git = this.gitAPI;
-            } else {
-                const gitExtension = vscode.extensions.getExtension<GitExtension>('vscode.git');
-                if (!gitExtension) {
-                    return;
-                }
-                git = gitExtension.exports.getAPI(1);
-            }
-
-            // Clear flags from all tracked repositories
-            for (const repoPath of this._affectedRepositories) {
-                const flagFile = path.join(repoPath, '.git', 'AI_IMPACT_PENDING');
-                if (fs.existsSync(flagFile)) {
-                    const content = fs.readFileSync(flagFile, 'utf8');
-                    
-                    // If it's a combined marker, revert to inline only
-                    if (content.includes('Inline + Agentic')) {
-                        fs.writeFileSync(flagFile, 'Impacted by AI');
-                        this.logger.appendLine(`[Tracker] Reverted flag to inline-only: ${repoPath}`);
-                    } else if (content.includes('Agentic')) {
-                        // Pure agentic, remove entirely
-                        fs.unlinkSync(flagFile);
-                        this.logger.appendLine(`[Tracker] Cleared agentic flag: ${repoPath}`);
-                    }
-                }
-            }
-            
-            this._affectedRepositories.clear();
-            this._editingSessionActive = false;
-            
-        } catch (error) {
-            this.logger.appendLine(`[Tracker] Error clearing flags: ${error}`);
-        }
+    private clearAgenticFlags(): void {
+        this.flagManager.revertAgenticFlags();
+        this._editingSessionActive = false;
     }
 
     private updateConfiguration(): void {
@@ -1049,62 +1015,7 @@ export class CopilotTracker implements vscode.Disposable {
             }
 
             if (repo) {
-                const gitDir = path.join(repo.rootUri.fsPath, '.git');
-                // Note: Git hooks are now installed globally by extension.ts on activation
-                
-                if (fs.existsSync(gitDir)) {
-                    const flagFile = path.join(gitDir, 'AI_IMPACT_PENDING');
-                    let finalMarker = marker;
-                    
-                    // Check for existing flag and consolidate
-                    if (fs.existsSync(flagFile)) {
-                        const existingMarker = fs.readFileSync(flagFile, 'utf8').trim();
-                        
-                        // Extract existing confidence if present
-                        const existingConfidenceMatch = existingMarker.match(/(\d+)%\s*confidence/);
-                        const existingConfidence = existingConfidenceMatch ? parseInt(existingConfidenceMatch[1], 10) : 0;
-                        
-                        // Extract new confidence if present
-                        const newConfidenceMatch = marker.match(/(\d+)%\s*confidence/);
-                        const newConfidence = newConfidenceMatch ? parseInt(newConfidenceMatch[1], 10) : 0;
-                        
-                        // Consolidation logic
-                        const existingIsInline = existingMarker.includes('Impacted by AI') && !existingMarker.includes('Agentic');
-                        const existingIsAgentic = existingMarker.includes('Agentic');
-                        const existingIsCombined = existingMarker.includes('Inline + Agentic');
-                        
-                        if (existingIsCombined) {
-                            // Already combined, keep it
-                            finalMarker = existingMarker;
-                        } else if (existingIsInline && isAgentic) {
-                            // Inline exists, adding agentic
-                            finalMarker = 'Impacted by AI (Inline + Agentic)';
-                        } else if (existingIsAgentic && !isAgentic) {
-                            // Agentic exists, adding inline
-                            finalMarker = 'Impacted by AI (Inline + Agentic)';
-                        } else if (existingIsAgentic && isAgentic) {
-                            // Both agentic - keep the HIGHER confidence score
-                            if (existingConfidence >= newConfidence) {
-                                finalMarker = existingMarker;
-                                this.logger.appendLine(`[Tracker] Keeping higher confidence: ${existingConfidence}% >= ${newConfidence}%`);
-                            } else {
-                                this.logger.appendLine(`[Tracker] Updating to higher confidence: ${newConfidence}% > ${existingConfidence}%`);
-                            }
-                        }
-                        // Otherwise, overwrite with new marker
-                    }
-                    
-                    fs.writeFileSync(flagFile, finalMarker);
-                    this.logger.appendLine(`[Tracker] ✓ Git flag set: ${finalMarker}`);
-                    
-                    // Track affected repository for potential cleanup
-                    if (isAgentic) {
-                        this._affectedRepositories.add(repo.rootUri.fsPath);
-                    }
-                    
-                    // Note: Git hooks are now installed globally by extension.ts
-                    // No need to install hooks per-repository
-                }
+                this.flagManager.write(repo.rootUri.fsPath, marker, isAgentic);
             } else {
                 this.logger.appendLine(`[Tracker] No Git repo for: ${uri.fsPath}`);
             }

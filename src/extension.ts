@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { CopilotTracker } from './tracker';
 import { CommitHookManager } from './commitHookManager';
+import { PendingFlagManager } from './pendingFlagManager';
 
 export const logger = vscode.window.createOutputChannel("AI Tracker Debug");
 
@@ -12,9 +13,12 @@ export function activate(context: vscode.ExtensionContext) {
     hookManager.installForWorkspace();
     context.subscriptions.push(hookManager);
 
+    const flagManager = new PendingFlagManager(logger);
+    context.subscriptions.push(flagManager);
+
     let tracker: CopilotTracker | undefined;
     try {
-        tracker = new CopilotTracker(logger);
+        tracker = new CopilotTracker(logger, flagManager);
         context.subscriptions.push(tracker);
         logger.appendLine('ACTIVATE: Tracker initialized.');
     } catch (e) {
@@ -37,6 +41,6 @@ export function activate(context: vscode.ExtensionContext) {
 
 export function deactivate() {
     logger.appendLine('DEACTIVATE: Extension stopping...');
-    // CommitHookManager.dispose() is called automatically via context.subscriptions
+    // CommitHookManager.dispose() and PendingFlagManager.dispose() are called automatically via context.subscriptions
 }
 
